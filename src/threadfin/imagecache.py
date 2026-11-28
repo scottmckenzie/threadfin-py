@@ -136,12 +136,18 @@ def image_base(base: str, env: str | None = None) -> str:
     raw = (os.environ.get(IMAGE_BASE_ENV, "") if env is None else env).strip().rstrip("/")
     if not raw:
         return base
-    parts = urlsplit(raw)
-    if parts.scheme in ("http", "https") and parts.hostname and not parts.query and not parts.fragment:
+    try:
+        parts = urlsplit(raw)
+        # "?" / "#" are checked in the text: an empty query or fragment ("https://x?") parses as none,
+        # but the appended /images/<name> would still land in it.
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and "?" not in raw and "#" not in raw
+    except ValueError:  # e.g. an unclosed IPv6 bracket
+        valid = False
+    if valid:
         return raw
     if raw not in _reported_bases:  # log each bad value once, not on every guide build
         _reported_bases.add(raw)
-        log.warning("ignoring %s=%r: not an http(s) URL without a query", IMAGE_BASE_ENV, raw)
+        log.warning("ignoring %s=%r: not an http(s) URL without a query or fragment", IMAGE_BASE_ENV, display_url(raw))
     return base
 
 

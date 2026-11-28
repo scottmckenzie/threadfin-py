@@ -150,11 +150,18 @@ class Names(unittest.TestCase):
             "https://",
             "https://img.example/?x=1",
             "https://img.example/#x",
+            "https://img.example?",
+            "https://img.example#",
+            "https://[img.example",
         ):
             with self.subTest(bad), self.assertLogs("threadfin.imagecache", "WARNING"):
                 self.assertEqual(image_base(lan, bad), lan)
         with self.assertNoLogs("threadfin.imagecache", "WARNING"):  # each bad value is reported once
             self.assertEqual(image_base(lan, "img.example"), lan)
+        with self.assertLogs("threadfin.imagecache", "WARNING") as logged:  # credentials are not logged
+            self.assertEqual(image_base(lan, "ftp://user:secret@img.example/?token=TOKEN"), lan)
+        self.assertNotIn("secret", logged.output[0])
+        self.assertNotIn("TOKEN", logged.output[0])
         with mock.patch.dict("os.environ", {IMAGE_BASE_ENV: "https://env.example"}):
             self.assertEqual(image_base(lan), "https://env.example")
         with mock.patch.dict("os.environ", {}, clear=True):
