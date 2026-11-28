@@ -153,6 +153,9 @@ class Names(unittest.TestCase):
             "https://img.example?",
             "https://img.example#",
             "https://[img.example",
+            "https://img.example:bad",
+            "https://img.example:70000",
+            "https://img.example:0",
         ):
             with self.subTest(bad), self.assertLogs("threadfin.imagecache", "WARNING"):
                 self.assertEqual(image_base(lan, bad), lan)

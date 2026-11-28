@@ -140,8 +140,14 @@ def image_base(base: str, env: str | None = None) -> str:
         parts = urlsplit(raw)
         # "?" / "#" are checked in the text: an empty query or fragment ("https://x?") parses as none,
         # but the appended /images/<name> would still land in it.
-        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and "?" not in raw and "#" not in raw
-    except ValueError:  # e.g. an unclosed IPv6 bracket
+        valid = (
+            parts.scheme in ("http", "https")
+            and bool(parts.hostname)
+            and "?" not in raw
+            and "#" not in raw
+            and parts.port != 0  # reading .port raises ValueError for a non-numeric or out-of-range port
+        )
+    except ValueError:  # an unclosed IPv6 bracket, a bad port
         valid = False
     if valid:
         return raw
