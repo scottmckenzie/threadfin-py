@@ -64,6 +64,14 @@ name (for example through a reverse proxy), list it in the `THREADFIN_ALLOWED_HO
 variable (comma-separated; `*` allows any name). Player and Plex / Emby / Jellyfin endpoints answer
 any name.
 
+With image caching on, the guide and playlist link cached images at the same address as the
+streams. Set `THREADFIN_IMAGE_BASE_URL` (an http(s) URL, for example
+`THREADFIN_IMAGE_BASE_URL=https://images.example.com`) to link them somewhere else while stream and
+lineup URLs stay unchanged. Plex refuses to fetch artwork from a private address, so this lets the
+images go through a public name (such as a tunnel that forwards only `/images/`) while the streams
+stay on the LAN. `/images/` answers any host name, so the name does not need to be in
+`THREADFIN_ALLOWED_HOSTS`. A value that is not an http(s) URL is ignored with a warning.
+
 Behind a reverse proxy every request appears to come from the proxy. Set `FORWARDED_ALLOW_IPS` to the
 proxy's address (for example `FORWARDED_ALLOW_IPS=192.0.2.1`; CIDR ranges are allowed) so backup
 channel failover, login throttling and the access log see the real client. List only the proxy: any

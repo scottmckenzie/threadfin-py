@@ -33,7 +33,7 @@ from .epg import EPGOptions, XMLTVStats, write_xmltv
 from .failover import Failover
 from .filters import FilterError
 from .hdhr import Device, PMSIds, lineup_pms, lineup_xepg
-from .imagecache import ImageCache, ImageSession, default_base
+from .imagecache import ImageCache, ImageSession, default_base, image_base
 from .logbuffer import LogBuffer
 from .playlist import PlaylistOptions, StreamInfo, StreamRegistry, build_playlist
 from .playlist import stream_id as stream_id_of
@@ -181,7 +181,7 @@ class Service:
     def _write_guide(self, now: datetime) -> XMLTVStats:
         """threadfin.xml (+ .gz); with ``cache.images`` the images go through the image cache."""
         settings, system = self.settings, self.system
-        session = self.images.session(default_base(settings)) if settings.cache_images else None
+        session = self.images.session(image_base(default_base(settings))) if settings.cache_images else None
         self._image_session = session
         options = EPGOptions(
             enable_non_ascii=settings.enable_non_ascii,
@@ -536,10 +536,11 @@ class Service:
 
     # --- serving ----------------------------------------------------------------
     def playlist(self, base_url: str, groups: list[str] | None = None) -> str:
+        images = image_base(base_url)
         options = PlaylistOptions(
             base_url=base_url,
             group_labels=tuple(g.label for g in self.stream_db.groups),
-            image_url=(lambda url: self.images.lookup(url, base_url))
+            image_url=(lambda url: self.images.lookup(url, images))
             if self.settings.cache_images
             else identity_image_url,
         )

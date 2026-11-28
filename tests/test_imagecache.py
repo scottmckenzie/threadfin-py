@@ -11,14 +11,17 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from webfixture import JPEG, PNG, AppTestCase, Provider
 
 from threadfin.imagecache import (
+    IMAGE_BASE_ENV,
     ImageCache,
     cache_name,
     configured_base,
     default_base,
+    image_base,
     image_headers,
     looks_like_image,
 )
@@ -135,6 +138,27 @@ class Names(unittest.TestCase):
         self.assertIsNone(configured_base(settings(force_https=True)))  # no HTTPS domain: not forced
         self.assertEqual(default_base(settings(bind_ip_address="10.1.2.3")), "http://10.1.2.3:34400")
         self.assertRegex(default_base(settings()), r"^http://[0-9.]+:34400$")
+
+    def test_image_base(self) -> None:
+        lan = "http://10.0.0.5:34400"
+        self.assertEqual(image_base(lan, ""), lan)  # unset: images use the same address as everything else
+        self.assertEqual(image_base(lan, " https://img.example/ "), "https://img.example")
+        self.assertEqual(image_base(lan, "http://img.example:8080/tv/"), "http://img.example:8080/tv")
+        for bad in (
+            "img.example",
+            "ftp://img.example",
+            "https://",
+            "https://img.example/?x=1",
+            "https://img.example/#x",
+        ):
+            with self.subTest(bad), self.assertLogs("threadfin.imagecache", "WARNING"):
+                self.assertEqual(image_base(lan, bad), lan)
+        with self.assertNoLogs("threadfin.imagecache", "WARNING"):  # each bad value is reported once
+            self.assertEqual(image_base(lan, "img.example"), lan)
+        with mock.patch.dict("os.environ", {IMAGE_BASE_ENV: "https://env.example"}):
+            self.assertEqual(image_base(lan), "https://env.example")
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(image_base(lan), lan)
 
 
 class Downloads(unittest.TestCase):
@@ -282,6 +306,24 @@ class ThroughTheApp(AppTestCase):
         self.assertEqual(
             {c["tvg-logo"] for c in saved.values()} - {""}, {f"{self.url}/img/a.png", f"{self.url}/img/bad.png"}
         )
+
+    def test_image_base_url(self) -> None:
+        """THREADFIN_IMAGE_BASE_URL moves only the image links; streams keep the address they had."""
+        with mock.patch.dict("os.environ", {IMAGE_BASE_ENV: "https://img.example/"}):
+            self.enable()
+            logo = cache_name(f"{self.url}/img/a.png")
+            guide = self.client.get("/xmltv/threadfin.xml").text
+            self.assertIn(f'src="https://img.example/images/{logo}"', guide)
+            self.assertNotIn("tv.example:34400/images/", guide)
+            playlist = self.client.get("/m3u/threadfin.m3u").text
+            self.assertIn(f'tvg-logo="https://img.example/images/{logo}"', playlist)
+            self.assertIn("http://tv.example:34400/stream/", playlist)
+            lineup = self.client.get("/lineup.json").json()
+            self.assertTrue(lineup)
+            self.assertTrue(all(entry["URL"].startswith("http://tv.example:34400/stream/") for entry in lineup))
+            # /images/ answers any host name, so the public name needs no THREADFIN_ALLOWED_HOSTS entry.
+            served = self.client.get(f"/images/{logo}", headers={"Host": "img.example"})
+            self.assertEqual(served.status_code, 200)
 
     def test_rebuild_does_not_download_again_and_prunes(self) -> None:
         self.enable()
