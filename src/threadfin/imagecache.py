@@ -123,6 +123,40 @@ def default_base(settings: Any) -> str:
     return f"http://{host}:{settings.port}" if settings.port else f"http://{host}"
 
 
+IMAGE_BASE_ENV = "THREADFIN_IMAGE_BASE_URL"
+_reported_bases: set[str] = set()
+
+
+def image_base(base: str, env: str | None = None) -> str:
+    """Where cached images are linked from: ``THREADFIN_IMAGE_BASE_URL`` when it is an http(s) URL,
+    else ``base`` (the address used for everything else).
+
+    This lets the guide and playlist link images through a public name while stream and lineup URLs
+    keep the LAN address. Plex, for one, refuses to fetch artwork from a private address."""
+    raw = (os.environ.get(IMAGE_BASE_ENV, "") if env is None else env).strip().rstrip("/")
+    if not raw:
+        return base
+    try:
+        parts = urlsplit(raw)
+        # "?" / "#" are checked in the text: an empty query or fragment ("https://x?") parses as none,
+        # but the appended /images/<name> would still land in it.
+        valid = (
+            parts.scheme in ("http", "https")
+            and bool(parts.hostname)
+            and "?" not in raw
+            and "#" not in raw
+            and parts.port != 0  # reading .port raises ValueError for a non-numeric or out-of-range port
+        )
+    except ValueError:  # an unclosed IPv6 bracket, a bad port
+        valid = False
+    if valid:
+        return raw
+    if raw not in _reported_bases:  # log each bad value once, not on every guide build
+        _reported_bases.add(raw)
+        log.warning("ignoring %s=%r: not an http(s) URL without a query or fragment", IMAGE_BASE_ENV, display_url(raw))
+    return base
+
+
 @dataclass(slots=True)
 class ImageSession:
     """The image lookups of one guide write: what it used and what is missing."""
@@ -230,12 +264,14 @@ class ImageCache:
 
 
 __all__ = [
+    "IMAGE_BASE_ENV",
     "IMAGE_TYPES",
     "ImageCache",
     "ImageSession",
     "cache_name",
     "configured_base",
     "default_base",
+    "image_base",
     "image_headers",
     "local_address",
     "looks_like_image",

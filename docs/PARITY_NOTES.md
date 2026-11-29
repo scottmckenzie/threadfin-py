@@ -313,6 +313,7 @@ contents, domain settings, the URL returned and the download queue).
 | Failed downloads were retried on every build. | **changed**: after 6 hours |
 | Turning `cache.images` off left the files until the next scheduled update; the cache was emptied before every scheduled update unless caching was on. | kept, and turning it off deletes the cache at once (also if it happens while images are downloading) |
 | A build during the downloads did not get its own download run. | **fixed** |
+| Images were always linked at the same base as streams, so they could not go through a different (public) name than the streams. | **added**: `THREADFIN_IMAGE_BASE_URL` (an http(s) URL) replaces the base of cached-image links in the guide and playlist; stream and lineup URLs are unchanged. Unset, or not an http(s) URL (warned once), it changes nothing |
 
 ## Command line (`cli.py`)
 
