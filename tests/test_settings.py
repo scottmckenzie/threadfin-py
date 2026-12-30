@@ -13,6 +13,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from threadfin.jsonio import JSONFileError, copy_atomic, load_json_object, save_json
 from threadfin.settings import Settings, SettingsError, create_uuid, load_settings
@@ -44,7 +45,9 @@ class GoldenSettingsTests(TempDirCase):
     def test_cases_present(self) -> None:
         self.assertGreaterEqual(len(CASES), 6)
 
-    def test_matches_go_output(self) -> None:
+    # The goldens were made outside a container, and CI may run in one (Forgejo's runner does).
+    @mock.patch("threadfin.settings.is_running_in_container", return_value=False)
+    def test_matches_go_output(self, _in_container: mock.Mock) -> None:
         for case in CASES:
             with self.subTest(case=case):
                 input_path = GOLDEN_DIR / f"{case}.input.json"
@@ -76,6 +79,15 @@ class GoldenSettingsTests(TempDirCase):
                 # Anything extra must be a key the input carried (Go would drop it) or a Python-only setting.
                 for key in set(ours) - set(golden) - PYTHON_ONLY:
                     self.assertIn(key, input_data)
+
+    def test_auto_update_is_off_in_a_container(self) -> None:
+        for in_container in (True, False):
+            with (
+                self.subTest(in_container=in_container),
+                mock.patch("threadfin.settings.is_running_in_container", return_value=in_container),
+            ):
+                self.system.file_settings.write_text("{}", "utf-8")
+                self.assertIs(load_settings(self.system).threadfin_auto_update, not in_container)
 
 
 class SettingsBehaviourTests(TempDirCase):

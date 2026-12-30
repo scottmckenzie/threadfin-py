@@ -1,10 +1,13 @@
+# GitHub only: Forgejo reads this file too, but skips the job (see its `if`).
 name: Docker
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*"] # always built: path filters do not apply to tags
+    paths-ignore: ["*.md", "docs/**"]
   pull_request: # build only: no login, no push
+    paths-ignore: ["*.md", "docs/**"]
   workflow_dispatch:
 
 permissions:
@@ -16,6 +19,7 @@ concurrency:
 
 jobs:
   image:
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     permissions:
       contents: read

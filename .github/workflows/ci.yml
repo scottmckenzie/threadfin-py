@@ -1,24 +1,54 @@
+# Runs on Forgejo (pull requests and main) and on GitHub, which gets main through a push mirror.
+# Lint always runs (ruff also checks code in Markdown); the tests only when more than docs changed.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Not on main: a docs-only push would cancel the tests of the push before it, and run none itself.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # to compare with BASE
+      # GitHub gets a public copy of this repository, so the private server's address must not be in any
+      # file or new commit message. The address comes from the server itself: it is not written here.
+      - name: No private server address
+        if: github.server_url != 'https://github.com'
+        shell: bash
+        run: |
+          host="${GITHUB_SERVER_URL#*://}"
+          found=0
+          if git grep -nIiF -e "$host"; then found=1; fi
+          if git log --format='%h %B' "$BASE..HEAD" 2>/dev/null | grep -iF -e "$host"; then found=1; fi
+          if [ "$found" = 1 ]; then echo "::error::the address of this server would become public"; exit 1; fi
+      # Tests are skipped when only root *.md files and docs/ changed. When in doubt they run.
+      - name: Is there more than documentation?
+        id: changes
+        shell: bash
+        run: |
+          code=true
+          if files="$(git diff --name-only --no-renames "$BASE...HEAD")" && [ -n "$files" ] &&
+            ! grep -qvE '^(docs/.*|[^/]+\.md)$' <<<"$files"; then code=false; fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
       - run: uv sync --locked
       - run: uv run ruff check
@@ -27,11 +57,14 @@ jobs:
         run: uv run pyrefly check --min-severity=warn
 
   test:
+    needs: lint
+    if: needs.lint.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"] # the minimum (requires-python) and the newest
+        python: ["3.12", "3.13", "3.14", "3.15"] # from the minimum (requires-python) to the newest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,11 +73,23 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install ffmpeg (for the real ffprobe test)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: | # Forgejo's jobs run as root, maybe without sudo
+          SUDO="$(command -v sudo || true)"
+          ${SUDO} apt-get update
+          ${SUDO} apt-get install -y --no-install-recommends ffmpeg
       - run: uv sync --locked
+      # Every version runs every test. Coverage is measured from 3.14 on, where it is cheap: before that
+      # it makes the memory tests several times slower (21 of 27 minutes on Forgejo's runner with 3.12).
+      - name: Tests (warnings are errors, see pyproject.toml)
+        if: matrix.python == '3.12' || matrix.python == '3.13'
+        run: uv run pytest
+        env:
+          PYTHONDEVMODE: "1"
       - name: Tests with coverage (warnings are errors, see pyproject.toml)
+        if: matrix.python != '3.12' && matrix.python != '3.13'
         run: uv run coverage run -m pytest
         env:
           PYTHONDEVMODE: "1"
       - name: Coverage (fails below fail_under in pyproject.toml)
+        if: matrix.python != '3.12' && matrix.python != '3.13'
         run: uv run coverage report

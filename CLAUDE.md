@@ -80,12 +80,21 @@ Always use `uv run` to execute Python code and tools. Never call `python`, `pyte
 - All CI/CD checks must pass
 - Minimum 1 approval required
 
-### GitHub Actions
+### Hosting and Actions
+- The repo lives on a private Forgejo server (the `origin` remote): branches and pull requests go
+  there. A push mirror copies it to public GitHub, so never commit on GitHub
+- Never put the Forgejo server's address in a file, commit message, branch name or tag: it would become
+  public. CI checks files and commit messages, and the templates in `.forgejo/default_merge_message/`
+  leave out the link that Forgejo adds to merge commits
+- Workflows stay in `.github/workflows/`, which both servers read. Never add `.forgejo/workflows/`:
+  Forgejo would then ignore `.github/workflows/`
+- `ci.yml` runs on both; keep it working as root and without `sudo` or `docker` (Forgejo's runner).
+  `docker.yml` publishes to ghcr.io from GitHub only (`if: github.server_url == 'https://github.com'`)
 - Pin every action to a full commit SHA, with the release tag in a comment:
   `uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`. Never use a tag or branch
   (`@v7`, `@main`), which can be moved to different code
-- Look up a release's SHA with `gh api repos/<owner>/<repo>/commits/<tag> --jq .sha`, and update the
-  SHA and the comment together
+- Look up a release's SHA with `git ls-remote --tags https://github.com/<owner>/<repo> '<tag>*'` (use
+  the `<tag>^{}` line if there is one), and update the SHA and the comment together
 
 ### Testing Requirements
 - Minimum 80% code coverage
@@ -108,7 +117,9 @@ Always use `uv run` to execute Python code and tools. Never call `python`, `pyte
     uv run coverage run -m pytest && uv run coverage report   # fails below 95% (lines + branches)
 
 CI (`.github/workflows/ci.yml`) runs the same lint, format, type, test and coverage checks on every
-pull request and push to `main`, with tests on Python 3.12 and 3.14 and `ffmpeg` installed.
+pull request (on Forgejo) and push to `main` (on both servers), but skips the tests if only root
+`*.md` files and `docs/` changed. It has tests on Python 3.12, 3.13, 3.14
+and 3.15 and `ffmpeg` installed. Coverage is measured on 3.14 and 3.15 only (much slower before 3.14).
 
 A commit that only reformats goes in `.git-blame-ignore-revs` (once it is on `main`).
 
