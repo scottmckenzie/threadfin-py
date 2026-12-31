@@ -96,6 +96,14 @@ Always use `uv run` to execute Python code and tools. Never call `python`, `pyte
 - Look up a release's SHA with `git ls-remote --tags https://github.com/<owner>/<repo> '<tag>*'` (use
   the `<tag>^{}` line if there is one), and update the SHA and the comment together
 
+### Releases
+1. Bump `__version__` in `src/threadfin/__init__.py` in a pull request (the only place it is set;
+   `DB_VERSION` in `system.py` is the settings format, not the app version)
+2. After the merge, with CI green, tag that commit on `main` and push the tag to `origin`:
+   `git tag -a v1.2.3 -m v1.2.3 && git push origin v1.2.3`. The mirror takes it to GitHub, where
+   `docker.yml` publishes the images `1.2.3` and `1.2`. It fails if the tag is not `v` + `__version__`
+3. Create the GitHub release from the existing tag (never let GitHub create the tag)
+
 ### Testing Requirements
 - Minimum 80% code coverage
 - All critical paths must have tests
