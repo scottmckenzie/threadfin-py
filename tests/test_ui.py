@@ -9,6 +9,7 @@ import os
 import re
 import zipfile
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 from webfixture import AppTestCase
@@ -19,6 +20,42 @@ from threadfin.ui import dom_id
 
 HX = {"HX-Request": "true"}
 MB = 1024 * 1024
+
+
+class FormValues(HTMLParser):
+    """``values``: what a browser would submit for the form as rendered."""
+
+    def __init__(self, page: str) -> None:
+        super().__init__()
+        self.values: dict[str, str] = {}
+        self.options: dict[str, dict[str, str]] = {}  # select name -> option value -> label
+        self._select = self._option = ""
+        self.feed(page)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {key: value or "" for key, value in attrs}
+        name, value = a.get("name", ""), a.get("value", "")
+        if tag == "select":
+            self._select = name
+            self.options[name] = {}
+        elif tag == "option" and self._select:
+            if not self.options[self._select] or "selected" in a:  # the first one, if none is selected
+                self.values[self._select] = value
+            self.options[self._select][value] = ""
+            self._option = value
+        elif tag == "input" and name and "disabled" not in a and a.get("type") != "file":
+            if a.get("type") != "checkbox":
+                self.values[name] = value
+            elif "checked" in a:
+                self.values[name] = "on"
+
+    def handle_data(self, data: str) -> None:
+        if self._select and self.options[self._select]:
+            self.options[self._select][self._option] += data.strip()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "select":
+            self._select = ""
 
 
 def triggers(response) -> dict:  # type: ignore[no-untyped-def]
@@ -377,7 +414,7 @@ class Mapping(AppTestCase):
         self.assertIn("1080p", cell)
         rows = self.client.get("/web/mapping/rows").text
         self.assertEqual(self.probe_cell(rows, channel_id), cell)  # the same cell the list renders
-        self.assertNotIn("hx-swap-oob", rows)
+        self.assertNotIn('hx-swap-oob="true"', rows)  # the probe cell; the filter's count is out-of-band
 
     def test_failed_probe_updates_the_list_row(self) -> None:
         channel_id = self.channel_ids()["Beta"]
@@ -399,6 +436,144 @@ class Mapping(AppTestCase):
         self.service.channels[channel_id].url = "/etc/passwd"
         response = self.client.post(f"/web/mapping/{channel_id}/probe", headers=HX)
         self.assertIn("unsupported URL scheme", response.text)
+
+    def test_missing_guide_filter_and_badge(self) -> None:
+        self.break_guide("Beta")
+        html = self.client.get("/web/mapping/rows?state=guide-missing").text
+        self.assertEqual(html.count('name="ids"'), 1)
+        self.assertIn('<span class="badge warning">not in this guide</span>', html)
+        self.assertNotIn("not in this guide", self.client.get("/web/mapping/rows?q=alpha").text)
+
+    def test_missing_guide_count(self) -> None:
+        beta = self.break_guide("Beta")
+        label = '<option value="guide-missing" id="state-guide-missing">Guide missing (1)</option>'
+        self.assertIn(label, self.client.get("/web/mapping").text)
+        swap = '<option id="state-guide-missing" hx-swap-oob="innerHTML">Guide missing ({})</option>'
+        self.assertIn(swap.format(1), self.client.get("/web/mapping/rows?q=alpha").text)  # not only the rows shown
+        self.service.channels[beta].x_hide_channel = True
+        empty = self.client.get("/web/mapping/rows?state=guide-missing").text
+        self.assertIn(swap.format(0), empty)  # also when there are no rows
+
+    def test_missing_guide_leaves_out_inactive_channels(self) -> None:
+        beta = self.break_guide("Beta")
+        self.service.channels[beta].x_active = False
+        html = self.client.get("/web/mapping/rows?state=guide-missing").text
+        self.assertNotIn('name="ids"', html)
+        self.assertIn("Guide missing (0)", html)
+        self.assertIn("not in this guide", self.client.get("/web/mapping/rows?state=inactive").text)  # badge stays
+
+    def test_missing_guide_file(self) -> None:
+        beta = self.break_guide("Beta")
+        self.service.channels[beta].x_xmltv_file = "gone.xml"
+        self.assertIn("guide not available", self.client.get("/web/mapping/rows").text)
+        form = self.client.get(f"/web/mapping/{beta}/edit").text
+        self.assertIn('value="old (guide not available)"', form)
+
+    def dialog(self, channel_id: str) -> FormValues:
+        return FormValues(self.client.get(f"/web/mapping/{channel_id}/edit").text)
+
+    def picker(self, channel_id: str, file: str) -> FormValues:
+        params = {"x-xmltv-file": file, "channel": channel_id}
+        return FormValues(self.client.get("/web/mapping/xmltv-picker", params=params).text)
+
+    def mapped(self, channel_id: str) -> tuple[bool, str, str]:
+        """(active, file, mapping), the same in memory and on disk."""
+        channel = self.service.channels[channel_id]
+        saved = json.loads(self.system.file_xepg.read_text())[channel_id]
+        found = (channel.x_active, channel.x_xmltv_file, channel.x_mapping)
+        self.assertEqual((saved["x-active"], saved["x-xmltv-file"], saved["x-mapping"]), found)
+        return found
+
+    def unloaded(self, *, deleted: bool) -> tuple[str, str, str]:
+        """The guide is not loaded; returns (guide file, active channel, inactive channel)."""
+        alpha, beta = self.channel_ids()["Alpha"], self.channel_ids()["Beta"]
+        self.client.patch(f"/api/v1/channels/{beta}", json={"x-active": False})
+        file = self.unload_guide(deleted=deleted)
+        self.assertEqual(self.mapped(alpha), (True, file, "a"))
+        self.assertEqual(self.mapped(beta), (False, file, "b"))
+        return file, alpha, beta
+
+    def check_rename_keeps_the_mapping(self, *, deleted: bool) -> None:
+        file, alpha, beta = self.unloaded(deleted=deleted)
+        for channel_id, expected in ((alpha, (True, file, "a")), (beta, (False, file, "b"))):
+            with self.subTest(active=expected[0]):
+                form = self.dialog(channel_id)
+                data = {**form.values, "x-name": "Renamed"}
+                response = self.client.post(f"/web/mapping/{channel_id}", data=data, headers=HX)
+                self.assertEqual(triggers(response).get("toast"), "Saved", response.text)
+                self.assertEqual(self.service.channels[channel_id].x_name, "Renamed")
+                self.assertEqual(self.mapped(channel_id), expected)
+                self.assertEqual(form.options["x-xmltv-file"].get(file), f"{file} (guide not available)")
+
+    def test_rename_keeps_the_mapping_of_an_unreadable_guide(self) -> None:
+        self.check_rename_keeps_the_mapping(deleted=False)
+
+    def test_rename_keeps_the_mapping_of_a_deleted_guide(self) -> None:
+        self.check_rename_keeps_the_mapping(deleted=True)
+
+    def test_deactivating_keeps_the_mapping_of_an_unloaded_guide(self) -> None:
+        file, alpha, _ = self.unloaded(deleted=False)
+        data = self.dialog(alpha).values
+        del data["x-active"]
+        self.client.post(f"/web/mapping/{alpha}", data=data, headers=HX)
+        self.assertEqual(self.mapped(alpha), (False, file, "a"))
+
+    def test_picker_round_trip_with_an_unloaded_guide(self) -> None:
+        file, alpha, _ = self.unloaded(deleted=False)
+        self.service.channels[alpha].x_mapping = "old"  # not the tvg-id
+        self.assertEqual(self.picker(alpha, "Threadfin Dummy").values["x-mapping"], "-")
+        self.assertEqual(self.picker(alpha, "other.xml").values["x-mapping"], "-")
+        back = self.picker(alpha, file).values
+        self.assertEqual((back["x-mapping"], back["q"]), ("old", "old (guide not available)"))
+        data = {**self.dialog(alpha).values, **back}
+        response = self.client.post(f"/web/mapping/{alpha}", data=data, headers=HX)
+        self.assertEqual(triggers(response).get("toast"), "Saved", response.text)
+        self.assertEqual(self.mapped(alpha), (True, file, "old"))
+
+    def test_refused_save_still_offers_the_unloaded_guide(self) -> None:
+        file, alpha, beta = self.unloaded(deleted=True)
+        data = {**self.dialog(beta).values, "x-active": "on"}  # activating needs a guide
+        form = FormValues(self.client.post(f"/web/mapping/{beta}", data=data, headers=HX).text)
+        self.assertEqual((form.values["x-xmltv-file"], form.values["x-mapping"]), (file, "b"))
+        self.assertEqual(self.mapped(beta), (False, file, "b"))
+        data = {**self.dialog(alpha).values, "x-xmltv-file": "-", "x-mapping": "-"}  # an active channel needs one
+        form = FormValues(self.client.post(f"/web/mapping/{alpha}", data=data, headers=HX).text)
+        self.assertEqual(form.values["x-xmltv-file"], "-")  # as entered
+        self.assertIn(file, form.options["x-xmltv-file"])
+        self.assertEqual(self.mapped(alpha), (True, file, "a"))
+
+    def test_only_an_unloaded_guide_is_added_to_the_files(self) -> None:
+        beta = self.break_guide("Beta")  # its guide is loaded
+        self.assertEqual(list(self.dialog(beta).options["x-xmltv-file"]), ["-", self.guide(), "Threadfin Dummy"])
+
+    def test_choosing_no_guide_clears_the_mapping(self) -> None:
+        _, _, beta = self.unloaded(deleted=False)
+        data = {**self.dialog(beta).values, "x-xmltv-file": "-", "x-mapping": "-"}
+        response = self.client.post(f"/web/mapping/{beta}", data=data, headers=HX)
+        self.assertEqual(triggers(response).get("toast"), "Saved", response.text)
+        self.assertEqual(self.mapped(beta), (False, "-", "-"))
+
+    def test_bulk_rematch(self) -> None:
+        self.assertIn('<option value="rematch">Re-match guide</option>', self.client.get("/web/mapping").text)
+        beta = self.break_guide("Beta")
+        data = {"ids": [beta], "action": "rematch"}
+        response = self.client.post("/web/mapping/bulk", data=data, headers=HX)
+        self.assertEqual(triggers(response)["toast"], "Re-matched 1 (1 by id, 0 by name), 0 still missing")
+        self.assertIn("refresh-list", triggers(response))
+        self.assertEqual(self.service.channels[beta].x_mapping, "b")
+        response = self.client.post("/web/mapping/bulk", data=data, headers=HX)
+        self.assertEqual(triggers(response)["toast"], "None of the selected channels has a missing guide")
+
+    def test_bulk_rematch_that_finds_nothing(self) -> None:
+        beta = self.break_guide("Beta")
+        channel = self.service.channels[beta]
+        channel.tvg_id = channel.x_name = channel.name = channel.tvg_name = "gone"
+        response = self.client.post("/web/mapping/bulk", data={"ids": [beta], "action": "rematch"}, headers=HX)
+        self.assertEqual(triggers(response)["toast"], "Re-matched 0 (0 by id, 0 by name), 1 still missing")
+
+    def test_bulk_rematch_of_an_unknown_channel(self) -> None:
+        response = self.client.post("/web/mapping/bulk", data={"ids": ["nope"], "action": "rematch"}, headers=HX)
+        self.assertEqual(triggers(response)["toast"], "unknown channels: nope")
 
 
 class Settings(AppTestCase):

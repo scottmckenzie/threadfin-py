@@ -16,6 +16,7 @@
       <td>{{ c.file_m3u_name }}<div class="muted">{{ c.x_group_title }}</div></td>
       <td>{% if c.x_xmltv_file in ("", "-") %}<span class="muted">–</span>{% else %}
         {{ names.get(c.x_xmltv_file, {}).get(c.x_mapping, c.x_mapping) }}
+        {% if problems[id] %}<span class="badge warning">{{ problems[id] }}</span>{% endif %}
         <div class="muted">{{ providers.get(c.x_xmltv_file, c.x_xmltv_file) }}</div>{% endif %}</td>
       <td class="nowrap">{% include "partials/probe_cell.html" %}</td>
       <td class="actions"><button type="button" hx-get="/web/mapping/{{ id }}/edit" hx-target="#dialog-body" hx-swap="innerHTML">Edit</button></td>
@@ -27,3 +28,4 @@
 {% else %}
 <p class="muted">No channels here.{% if not service.channels %} Add a playlist and an XMLTV guide first.{% endif %}</p>
 {% endif %}
+<option id="state-guide-missing" hx-swap-oob="innerHTML">Guide missing ({{ guide_missing }})</option>

@@ -76,6 +76,9 @@ class GoldenXEPGTests(unittest.TestCase):
                 kept = [c for c in golden["xepg"].values() if c["x-active"] and not c["x-hide-channel"]]
                 self.assertEqual(result.xepg_count, len(kept))
                 self.assertGreaterEqual(golden["xepgCount"], len(kept))
+                for channels_of_file in mapping.values():
+                    for info in channels_of_file.values():
+                        info.pop("names", None)  # not in Go: kept for re-matching by name
                 self.assertEqual(mapping, golden["mapping"])
 
     def test_intentional_divergences_really_diverge(self) -> None:

@@ -14,6 +14,7 @@ from webfixture import AppTestCase
 from threadfin.access import COOKIE
 from threadfin.api import INVALID_COMMAND, LOGIN_INCORRECT
 from threadfin.auth import LEVEL_API, LEVEL_WEB
+from threadfin.service import Service
 
 JSON = {"content-type": "application/json"}
 
@@ -196,6 +197,147 @@ class Channels(AppTestCase):
         files = self.client.get("/api/v1/xmltv").json()
         guide = next(name for name in files if name != "Threadfin Dummy")
         self.assertEqual([c["name"] for c in files[guide]], ["Alpha TV", "Beta TV", "Gamma TV"])
+
+    def test_guide_missing_flag(self) -> None:
+        broken = self.break_guide("Beta")
+        flags = {c["id"]: c["guide-missing"] for c in self.client.get("/api/v1/channels").json()}
+        self.assertEqual([cid for cid, missing in flags.items() if missing], [broken])
+        self.assertTrue(self.client.get(f"/api/v1/channels/{broken}").json()["guide-missing"])
+
+    def test_rematch(self) -> None:
+        alpha, beta, gamma = (self.break_guide(n) for n in ("Alpha", "Beta", "Gamma"))
+        channels = self.service.channels
+        channels[beta].x_name = "beta tv"
+        channels[gamma].x_active = False
+        before = channels[beta].copy()
+        guide = self.service.xmltv_mapping[before.x_xmltv_file]
+        guide["b2"] = {**guide.pop("b"), "id": "b2"}  # Beta matches by name only
+        del guide["c"]  # Gamma by neither
+        with mock.patch.object(self.service, "rebuild", wraps=self.service.rebuild) as rebuild:
+            response = self.client.post("/api/v1/channels/rematch", json={"ids": [alpha, beta, gamma]})
+        self.assertEqual(response.json(), {"by_id": 1, "by_name": 1, "unmatched": 1})
+        rebuild.assert_awaited_once()
+        saved = json.loads(self.system.file_xepg.read_text())
+        self.assertEqual([saved[i]["x-mapping"] for i in (alpha, beta, gamma)], ["a", "b2", "old"])
+        channels = self.service.channels
+        self.assertEqual([channels[i].x_mapping for i in (alpha, beta, gamma)], ["a", "b2", "old"])
+        self.assertFalse(channels[gamma].x_active)
+        after = channels[beta]
+        self.assertEqual(
+            (after.x_name, after.x_channel_id, after.x_active), (before.x_name, before.x_channel_id, before.x_active)
+        )
+
+    def test_rematch_after_the_guide_provider_was_deleted(self) -> None:
+        alpha = self.channel_ids()["Alpha"]
+        guide = self.service.channels[alpha].x_xmltv_file
+        self.service.channels[alpha].x_xmltv_file = "gone.xml"
+        response = self.client.post("/api/v1/channels/rematch", json={"ids": [alpha]})
+        self.assertEqual(response.json(), {"by_id": 1, "by_name": 0, "unmatched": 0})
+        self.assertEqual(self.service.channels[alpha].x_xmltv_file, guide)
+
+    def test_rematch_keeps_the_mapping_of_an_unreadable_guide(self) -> None:
+        alpha = self.channel_ids()["Alpha"]
+        guide = self.service.channels[alpha].x_xmltv_file
+        [local] = self.service.manager.local_files("xmltv")
+        local.unlink()  # still configured, but not loaded
+        self.service.xmltv_mapping["other.xml"] = self.service.xmltv_mapping.pop(guide)  # it has id "a" too
+        response = self.client.post("/api/v1/channels/rematch", json={"ids": [alpha]})
+        self.assertEqual(response.json(), {"by_id": 0, "by_name": 0, "unmatched": 1})
+        channel = self.service.channels[alpha]
+        self.assertEqual((channel.x_xmltv_file, channel.x_mapping), (guide, "a"))
+
+    def test_rematch_leaves_good_channels_alone(self) -> None:
+        ids = list(self.channel_ids().values())
+        response = self.client.post("/api/v1/channels/rematch", json={"ids": ids})
+        self.assertEqual(response.json(), {"by_id": 0, "by_name": 0, "unmatched": 0})
+
+    def test_rematch_without_a_match_does_not_rebuild(self) -> None:
+        alpha = self.break_guide("Alpha")
+        self.service.xmltv_mapping[self.service.channels[alpha].x_xmltv_file] = {}
+        with mock.patch.object(Service, "rebuild", new_callable=mock.AsyncMock) as rebuild:
+            response = self.client.post("/api/v1/channels/rematch", json={"ids": [alpha]})
+        self.assertEqual(response.json(), {"by_id": 0, "by_name": 0, "unmatched": 1})
+        rebuild.assert_not_awaited()
+
+    def test_rematch_validation(self) -> None:
+        for body in ({"ids": ["nope"]}, {"ids": "x"}, {"ids": [1]}, {}):
+            with self.subTest(body):
+                self.assertEqual(self.client.post("/api/v1/channels/rematch", json=body).status_code, 400)
+
+    def patch_channel(self, channel_id: str, body: dict[str, object]) -> int:
+        return self.client.patch(f"/api/v1/channels/{channel_id}", json=body).status_code
+
+    def assert_refused(self, channel_id: str, body: dict[str, object]) -> None:
+        def state() -> tuple[object, str]:
+            return {i: c.to_json() for i, c in self.service.channels.items()}, self.system.file_xepg.read_text()
+
+        before = state()
+        with self.subTest(body):
+            self.assertEqual(self.patch_channel(channel_id, body), 400)
+            self.assertEqual(state(), before)
+
+    def test_patch_of_a_channel_missing_from_its_guide(self) -> None:
+        beta = self.break_guide("Beta")
+        self.assertEqual(self.patch_channel(beta, {"x-name": "Renamed"}), 200)
+        self.assertEqual(self.patch_channel(beta, {"x-active": False}), 200)
+        channel = self.service.channels[beta]
+        self.assertEqual((channel.x_name, channel.x_active, channel.x_mapping), ("Renamed", False, "old"))
+
+    def test_patch_refuses_wrong_mappings_in_a_loaded_guide(self) -> None:
+        beta, gamma = self.break_guide("Beta"), self.break_guide("Gamma")
+        self.service.channels[gamma].x_active = False
+        self.assert_refused(gamma, {"x-active": True})
+        self.assert_refused(gamma, {"x-mapping": "zzz"})
+        self.assert_refused(beta, {"x-mapping": "zzz"})
+        self.assert_refused(beta, {"x-mapping": "-"})
+        self.assert_refused(beta, {"x-xmltv-file": "-"})
+
+    def test_patch_refuses_wrong_mappings_with_an_unloaded_guide(self) -> None:
+        for name in ("Beta", "Gamma"):
+            self.service.channels[self.channel_ids()[name]].x_active = False
+        file = self.unload_guide(deleted=False)
+        alpha, beta, gamma = (self.channel_ids()[name] for name in ("Alpha", "Beta", "Gamma"))
+        self.assert_refused(beta, {"x-active": True})
+        self.assert_refused(beta, {"x-active": True, "x-xmltv-file": file, "x-mapping": "b"})
+        for channel_id in (alpha, beta):
+            self.assert_refused(channel_id, {"x-mapping": "c"})
+            self.assert_refused(channel_id, {"x-xmltv-file": file, "x-mapping": "c"})
+            self.assert_refused(channel_id, {"x-xmltv-file": "other.xml"})
+            self.assert_refused(channel_id, {"x-xmltv-file": "other.xml", "x-mapping": "-"})
+        self.assert_refused(alpha, {"x-mapping": "-"})
+        self.assert_refused(alpha, {"x-xmltv-file": "-"})
+        # The file is only accepted for the channel that has it.
+        self.assertEqual(self.patch_channel(gamma, {"x-xmltv-file": "-"}), 200)
+        self.assert_refused(gamma, {"x-xmltv-file": file, "x-mapping": "-"})
+        self.assert_refused(gamma, {"x-mapping": "c"})  # a mapping without a file
+
+    def test_patch_still_checks_channels_that_are_not_flagged(self) -> None:
+        beta = self.channel_ids()["Beta"]
+        guide = self.service.channels[beta].x_xmltv_file
+        for active, file, mapping in ((True, "-", "-"), (True, guide, "-"), (False, "-", "b")):
+            with self.subTest(active=active, file=file, mapping=mapping):
+                channel = self.service.channels[beta]
+                channel.x_active, channel.x_xmltv_file, channel.x_mapping = active, file, mapping
+                self.assert_refused(beta, {"x-name": "Renamed"})
+
+    def test_bulk_with_a_broken_mapping(self) -> None:
+        beta = self.break_guide("Beta")
+        ids = list(self.channel_ids().values())
+        for changes in ({"x-hide-channel": True}, {"x-category": "News"}, {"x-channels-start": "500"},
+                        {"x-active": False}):  # fmt: skip
+            with self.subTest(changes):
+                response = self.client.post("/api/v1/channels/bulk", json={"ids": ids, "changes": changes})
+                self.assertEqual(response.status_code, 200, response.text)
+        channel = self.service.channels[beta]
+        self.assertTrue(channel.x_hide_channel)
+        self.assertEqual(channel.x_category, "News")
+        self.assertIn(channel.x_channel_id, ("500", "501", "502"))
+        self.assertFalse(channel.x_active)
+        self.assertEqual(channel.x_mapping, "old")
+        before = {cid: c.to_json() for cid, c in self.service.channels.items()}
+        response = self.client.post("/api/v1/channels/bulk", json={"ids": ids, "changes": {"x-active": True}})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual({cid: c.to_json() for cid, c in self.service.channels.items()}, before)
 
     def test_probe_rejects_unprobeable_url(self) -> None:
         channel_id = self.channel_ids()["Alpha"]

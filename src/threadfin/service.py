@@ -32,6 +32,7 @@ from .backup import AutoBackupResult, BackupError, RestoreResult, auto_backup, r
 from .epg import EPGOptions, XMLTVStats, write_xmltv
 from .failover import Failover
 from .filters import FilterError
+from .guide_match import NO_GUIDE, GuideMatcher, guide_problem
 from .hdhr import Device, PMSIds, lineup_pms, lineup_xepg
 from .imagecache import ImageCache, ImageSession, default_base, image_base
 from .logbuffer import LogBuffer
@@ -66,6 +67,15 @@ class BuildReport:
     removed: int = 0
     programmes: int = 0
     streams: int = 0
+
+
+@dataclass(frozen=True)
+class RematchResult:
+    """Flagged channels of a re-match, by how they were matched."""
+
+    by_id: int
+    by_name: int
+    unmatched: int
 
 
 class Service:
@@ -408,12 +418,23 @@ class Service:
 
     async def edit_channel(self, channel_id: str, data: Mapping[str, Any]) -> XEPGChannel:
         """Mapping dialog (Go ``saveXEpgMapping``, which replaced the whole database with the
-        browser's copy). Raises ``KeyError`` for an unknown channel. Rebuilds."""
-        changes = admin.channel_changes(data, self.xmltv_mapping)
+        browser's copy). Raises ``KeyError`` for an unknown channel. Rebuilds.
+
+        A flagged channel (``guide_problem``) keeps its mapping while other fields are edited; it
+        cannot be activated, and any new mapping is checked."""
 
         def apply() -> XEPGChannel:
-            updated = admin.apply_channel_changes(self.channels[channel_id], changes)
-            admin.check_mapping(updated, self.xmltv_mapping)
+            stored = self.channels[channel_id]
+            problem = guide_problem(stored, self.xmltv_mapping)
+            files = self.xmltv_mapping
+            if problem == NO_GUIDE:  # the dialog sends the stored file back: known, but without channels
+                no_channels: ChannelMapping = {}
+                files = {**files, stored.x_xmltv_file: no_channels}
+            updated = admin.apply_channel_changes(stored, admin.channel_changes(data, files))
+            same_mapping = (updated.x_xmltv_file, updated.x_mapping) == (stored.x_xmltv_file, stored.x_mapping)
+            activated = updated.x_active and not stored.x_active
+            if not (problem and same_mapping and not activated):
+                admin.check_mapping(updated, files)
             self.channels = {**self.channels, channel_id: updated}
             save_xepg(str(self.system.file_xepg), self.channels)
             return updated
@@ -429,16 +450,15 @@ class Service:
         ids = list(dict.fromkeys(channel_ids))
 
         def apply() -> int:
-            missing = [i for i in ids if i not in self.channels]
-            if missing:
-                raise admin.AdminError(f"unknown channels: {', '.join(missing)}")
+            self._require_channels(ids)
             updated = {i: admin.apply_channel_changes(self.channels[i], changes) for i in ids}
             if start is not None:
                 order = sorted(ids, key=lambda i: (parse_float(updated[i].x_channel_id) or 0, i))
                 for offset, i in enumerate(order):
                     updated[i].x_channel_id = go_g(start + offset)
-            for channel in updated.values():
-                admin.check_mapping(channel, self.xmltv_mapping)
+            if changes.get("x_active") is True:  # nothing else touches the mapping
+                for channel in updated.values():
+                    admin.check_mapping(channel, self.xmltv_mapping)
             self.channels = {**self.channels, **updated}
             save_xepg(str(self.system.file_xepg), self.channels)
             return len(updated)
@@ -446,6 +466,50 @@ class Service:
         count = await self._locked(apply)
         await self.rebuild()
         return count
+
+    async def rematch_channels(self, channel_ids: Iterable[str]) -> RematchResult:
+        """Map the flagged channels among ``channel_ids`` to the current guide (``GuideMatcher``);
+        the others are left alone. Rebuilds if something matched."""
+        ids = list(dict.fromkeys(channel_ids))
+
+        def apply() -> RematchResult:
+            self._require_channels(ids)
+            known_files = {path.name for path in self.manager.local_files("xmltv")}
+            matcher = GuideMatcher(self.xmltv_mapping, known_files)
+            updated: dict[str, XEPGChannel] = {}
+            by_id = by_name = unmatched = 0
+            for channel_id in ids:
+                channel = self.channels[channel_id]
+                if not guide_problem(channel, self.xmltv_mapping):
+                    continue
+                match = matcher.find(channel)
+                if match is None:
+                    unmatched += 1
+                    continue
+                if match.by == "id":
+                    by_id += 1
+                else:
+                    by_name += 1
+                updated[channel_id] = channel.copy()
+                updated[channel_id].x_xmltv_file = match.file
+                updated[channel_id].x_mapping = match.channel_id
+            if updated:
+                self.channels = {**self.channels, **updated}
+                save_xepg(str(self.system.file_xepg), self.channels)
+            return RematchResult(by_id, by_name, unmatched)
+
+        result = await self._locked(apply)
+        log.info(
+            "guide re-match: %d by id, %d by name, %d still missing", result.by_id, result.by_name, result.unmatched
+        )
+        if result.by_id or result.by_name:
+            await self.rebuild()
+        return result
+
+    def _require_channels(self, ids: Iterable[str]) -> None:
+        missing = [i for i in ids if i not in self.channels]
+        if missing:
+            raise admin.AdminError(f"unknown channels: {', '.join(missing)}")
 
     async def set_ppv(self, active: bool) -> int:
         """``/ppv/enable`` activates every channel mapped to the PPV dummy guide, ``/ppv/disable``
@@ -597,4 +661,4 @@ class Service:
         return ""
 
 
-__all__ = ["XMLTV_FILE", "BuildReport", "Service"]
+__all__ = ["XMLTV_FILE", "BuildReport", "RematchResult", "Service"]

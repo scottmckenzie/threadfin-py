@@ -26,7 +26,7 @@ and extended with stored results. Existing `~/.threadfin` config folders stay co
 | Backup channels | changed: switched on repeated requests (Go switched inside its stream buffer); see the reverse proxy note below |
 | SSDP discovery | dropped (add the tuner in Plex / Emby / Jellyfin by URL) |
 | HDHomeRun tuners as a channel source | dropped (`files.hdhr` is kept in settings.json but ignored) |
-| Web UI (`/web/`: status, playlists, XMLTV, filters, mapping with probe, users, settings, backup / restore, log) | done, htmx, tested through the app |
+| Web UI (`/web/`: status, playlists, XMLTV, filters, mapping with probe and guide re-matching, users, settings, backup / restore, log) | done, htmx, tested through the app |
 | REST API (`/api/v1/`), Go's `/api/`, `/ppv/`, `/data_images/` | done; settings and filter saving golden-tested against Go (56 cases) |
 | `threadfin` command (start, `-restore`, `-info`) | done, tested with a real server process |
 | Image cache (`cache.images`, `/images/`) | done; URL lookups golden-tested against Go (8 cases, 14 URLs each), downloads in the background |
@@ -102,7 +102,7 @@ login and credential check until the oldest failure is 15 minutes old.
 | `GET` / `PATCH /settings` | settings (the settings-page keys; unknown keys are refused) |
 | `GET` / `POST /providers/{m3u,xmltv}`, `GET` / `PATCH` / `DELETE /providers/{kind}/{id}`, `POST .../refresh` | playlists, guides |
 | `GET` / `POST /filters`, `PATCH` / `DELETE /filters/{id}`, `GET /groups` | filters and M3U groups |
-| `GET /channels[?active=&group=]`, `GET` / `PATCH /channels/{id}`, `POST /channels/bulk {"ids", "changes"}` | channel mapping |
+| `GET /channels[?active=&group=]`, `GET` / `PATCH /channels/{id}`, `POST /channels/bulk {"ids", "changes"}`, `POST /channels/rematch {"ids"}` (returns `{"by_id", "by_name", "unmatched"}`) | channel mapping; `guide-missing` in a channel is true when its guide channel is gone |
 | `POST /channels/{id}/probe[?force=1]`, `GET /channels/{id}/probes`, `GET /xmltv`, `POST /logos` | probe, guide channels, logo upload |
 | `GET` / `POST /users`, `PATCH` / `DELETE /users/{id}` | users |
 | `GET /backup`, `POST /restore` (multipart `file` or a zip body) | backup and restore |

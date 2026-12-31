@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 DUMMY_FILE = "Threadfin Dummy"
 DUMMY_MINUTES = ("30", "60", "90", "120", "180", "240", "360")
 
-ChannelMapping = dict[str, dict[str, Any]]  # channel id -> {id, display-name, icon, active}
+ChannelMapping = dict[str, dict[str, Any]]  # channel id -> {id, display-name, names, icon, active}
 ImageURL = Callable[[str], str]
 
 
@@ -98,6 +98,7 @@ def scan_channels(path: str | os.PathLike[str], image_url: ImageURL = identity_i
         channels[channel_id] = {
             "id": channel_id,
             "display-name": friendly_display_name(names),
+            "names": names,
             "icon": image_url(icon),
             "active": active,
         }

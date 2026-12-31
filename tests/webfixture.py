@@ -95,5 +95,21 @@ class AppTestCase(unittest.TestCase):
         """Channel name -> id."""
         return {c.name: cid for cid, c in self.service.channels.items()}
 
+    def break_guide(self, name: str) -> str:
+        """Map that channel to a guide id the guide does not have; returns the channel's id."""
+        channel_id = self.channel_ids()[name]
+        self.service.channels[channel_id].x_mapping = "old"
+        return channel_id
+
+    def unload_guide(self, *, deleted: bool) -> str:
+        """The guide is no longer loaded: provider deleted, or its file is gone. Returns the file name."""
+        [local] = self.service.manager.local_files("xmltv")
+        if deleted:
+            asyncio.run(self.service.delete_provider("xmltv", local.stem))
+        else:
+            local.unlink()
+            self.service.build()
+        return local.name
+
     def enable_auth(self) -> None:
         self.service.settings.authentication_web = True

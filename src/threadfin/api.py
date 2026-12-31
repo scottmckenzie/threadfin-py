@@ -16,7 +16,8 @@ import asyncio
 import json
 import os
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import asdict
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -31,12 +32,14 @@ from .access import NotLoggedIn, base_url, client_address, csrf_ok, current_user
 from .admin import LOGO_TYPES, PROVIDER_KINDS, AdminError, logo_filename, receive_upload, save_logo
 from .auth import LEVEL_API, LEVEL_WEB, AuthError, TooManyAttempts
 from .backup import BackupError, create_backup
+from .guide_match import guide_problem
 from .imagecache import image_headers
 from .probe import InvalidProbeURLError
 from .probe_store import ProbeRecord
 from .providers import ProviderError
 from .service import API_VERSION, Service
 from .xepg import XEPGChannel
+from .xmltv import ChannelMapping
 
 Handler = Callable[[Request], Awaitable[Response]]
 
@@ -59,8 +62,15 @@ async def json_object(request: Request) -> dict[str, Any]:
     return body
 
 
-def channel_json(channel_id: str, channel: XEPGChannel) -> dict[str, Any]:
-    return {"id": channel_id, **channel.to_json()}
+def channel_json(channel_id: str, channel: XEPGChannel, guides: Mapping[str, ChannelMapping]) -> dict[str, Any]:
+    return {"id": channel_id, **channel.to_json(), "guide-missing": bool(guide_problem(channel, guides))}
+
+
+def channel_id_list(body: Mapping[str, Any]) -> list[str]:
+    ids = body.get("ids")
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise AdminError('expected {"ids": [...]}')
+    return ids
 
 
 def probe_json(record: ProbeRecord) -> dict[str, Any]:
@@ -253,7 +263,7 @@ def routes(service: Service) -> list[BaseRoute]:
     # --- channels ----------------------------------------------------------------------------
     async def list_channels(request: Request) -> Response:
         query = request.query_params
-        channels = [channel_json(cid, ch) for cid, ch in service.channels.items()]
+        channels = [channel_json(cid, ch, service.xmltv_mapping) for cid, ch in list(service.channels.items())]
         if "active" in query:
             want = query["active"].lower() in ("1", "true", "yes")
             channels = [c for c in channels if c["x-active"] is want]
@@ -264,21 +274,25 @@ def routes(service: Service) -> list[BaseRoute]:
     async def get_channel(request: Request) -> Response:
         channel_id = request.path_params["id"]
         channel = service.channels[channel_id]
-        return JSONResponse(channel_json(channel_id, channel))
+        return JSONResponse(channel_json(channel_id, channel, service.xmltv_mapping))
 
     async def patch_channel(request: Request) -> Response:
         channel_id = request.path_params["id"]
         if channel_id not in service.channels:
             raise KeyError(channel_id)
         channel = await service.edit_channel(channel_id, await json_object(request))
-        return JSONResponse(channel_json(channel_id, channel))
+        return JSONResponse(channel_json(channel_id, channel, service.xmltv_mapping))
 
     async def bulk_channels(request: Request) -> Response:
         body = await json_object(request)
-        ids, changes = body.get("ids"), body.get("changes")
-        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids) or not isinstance(changes, dict):
+        ids, changes = channel_id_list(body), body.get("changes")
+        if not isinstance(changes, dict):
             raise AdminError('expected {"ids": [...], "changes": {...}}')
         return JSONResponse({"changed": await service.edit_channels(ids, changes)})
+
+    async def rematch_channels(request: Request) -> Response:
+        ids = channel_id_list(await json_object(request))
+        return JSONResponse(asdict(await service.rematch_channels(ids)))
 
     async def probe_channel(request: Request) -> Response:
         force = request.query_params.get("force", "").lower() in ("1", "true", "yes")
@@ -377,6 +391,7 @@ def routes(service: Service) -> list[BaseRoute]:
         ("/groups", groups, ["GET"]),
         ("/channels", list_channels, ["GET"]),
         ("/channels/bulk", bulk_channels, ["POST"]),
+        ("/channels/rematch", rematch_channels, ["POST"]),
         ("/channels/{id}", get_channel, ["GET"]),
         ("/channels/{id}", patch_channel, ["PATCH"]),
         ("/channels/{id}/probe", probe_channel, ["POST"]),

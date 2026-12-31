@@ -41,6 +41,7 @@ from .access import (
 from .admin import CHANNEL_ATTRIBUTES, PROVIDER_KINDS, AdminError, receive_upload, save_logo
 from .auth import LEVEL_WEB, AuthError, TooManyAttempts
 from .backup import BackupError, create_backup
+from .guide_match import NO_GUIDE, NOT_IN_GUIDE, guide_problem
 from .probe import InvalidProbeURLError
 from .providers import ProviderError
 from .service import Service
@@ -123,11 +124,12 @@ def xmltv_label(service: Service, file: str, channel_id: str) -> str:
 
 
 def picker_label(service: Service, file: str, channel_id: str) -> str:
-    """What the picker shows: the guide channel, or the stored id if the guide lacks it now (the
-    mapping is kept, not silently dropped)."""
+    """What the picker shows: the guide channel, or the stored id if the guide lacks it now or is
+    not loaded (the mapping is kept, not silently dropped)."""
     if channel_id in ("", "-"):
         return ""
-    return xmltv_label(service, file, channel_id) or f"{channel_id} (not in this guide)"
+    problem = NOT_IN_GUIDE if file in service.xmltv_mapping else NO_GUIDE
+    return xmltv_label(service, file, channel_id) or f"{channel_id} ({problem})"
 
 
 def search_xmltv(service: Service, file: str, query: str, limit: int = MAX_MATCHES) -> list[tuple[str, str]]:
@@ -419,9 +421,19 @@ def routes(service: Service) -> list[BaseRoute]:
         return done("Deleted")
 
     # --- mapping ---------------------------------------------------------------------------------
+    def is_guide_missing(channel: XEPGChannel) -> bool:
+        """What "Guide missing (N)" lists and counts."""
+        if not channel.x_active or channel.x_hide_channel:
+            return False
+        return bool(guide_problem(channel, service.xmltv_mapping))
+
+    def guide_missing_count() -> int:
+        return sum(map(is_guide_missing, list(service.channels.values())))
+
     async def mapping_page(request: Request) -> Response:
-        groups = sorted({c.x_group_title for c in service.channels.values() if c.x_group_title}, key=str.lower)
-        return render(request, "mapping.html", page="mapping", groups=groups, categories=categories(service))
+        groups = sorted({c.x_group_title for c in list(service.channels.values()) if c.x_group_title}, key=str.lower)
+        return render(request, "mapping.html", page="mapping", groups=groups, categories=categories(service),
+                      guide_missing=guide_missing_count())  # fmt: skip
 
     def mapping_rows_for(query: Mapping[str, str]) -> tuple[list[tuple[str, XEPGChannel]], int]:
         text = query.get("q", "").strip().lower()
@@ -431,10 +443,11 @@ def routes(service: Service) -> list[BaseRoute]:
             "active": lambda c: c.x_active and not c.x_hide_channel,
             "inactive": lambda c: not c.x_active and not c.x_hide_channel,
             "hidden": lambda c: c.x_hide_channel,
+            "guide-missing": is_guide_missing,
             "all": lambda c: True,  # also any other state
         }
         wanted = by_state.get(state, by_state["all"])
-        for channel_id, channel in service.channels.items():
+        for channel_id, channel in list(service.channels.items()):
             if not wanted(channel):
                 continue
             if group and channel.x_group_title != group:
@@ -452,19 +465,20 @@ def routes(service: Service) -> list[BaseRoute]:
             for file, channels in service.xmltv_mapping.items()
         }
         providers = {name: label for name, label in xmltv_files(service)}
-        return {"names": names, "providers": providers,
+        problems = {cid: guide_problem(channel, service.xmltv_mapping) for cid, channel in rows}
+        return {"names": names, "providers": providers, "problems": problems,
                 "probes": service.probe_results([cid for cid, _ in rows])}  # fmt: skip
 
     async def mapping_rows(request: Request) -> Response:
         rows, total = mapping_rows_for(request.query_params)
         return render(request, "partials/mapping_rows.html", rows=rows, total=total, limit=MAX_ROWS,
-                      **mapping_context(rows))  # fmt: skip
+                      guide_missing=guide_missing_count(), **mapping_context(rows))  # fmt: skip
 
     def backup_choices(channel: XEPGChannel, channel_id: str) -> list[tuple[str, str]]:
         """(text, label) for the backup name suggestions: the text the build matches (the stream's
         tvg-name, else its name), labelled "<number> · <x_name>" from the channel made from that stream,
         so typing a channel number finds it (browsers match the label as well as the value)."""
-        made = {(c.file_m3u_id, c.url): c for cid, c in service.channels.items() if cid != channel_id}
+        made = {(c.file_m3u_id, c.url): c for cid, c in list(service.channels.items()) if cid != channel_id}
         choices: dict[str, str] = {}
         for stream in service.stream_db.active:
             text = stream.get("tvg-name") or stream.get("name")
@@ -476,12 +490,18 @@ def routes(service: Service) -> list[BaseRoute]:
             choices.setdefault(text, label)
         return sorted(choices.items())
 
-    def channel_form(request: Request, channel_id: str, channel: XEPGChannel, error: str = "") -> Response:
+    def channel_form(request: Request, channel_id: str, stored: XEPGChannel, entered: XEPGChannel | None = None,
+                     error: str = "") -> Response:  # fmt: skip
+        """``entered``: a refused edit, shown instead of the stored channel."""
+        channel = entered or stored
         file = channel.x_xmltv_file
+        files = xmltv_files(service)
+        if guide_problem(stored, service.xmltv_mapping) == NO_GUIDE:  # else saving would drop the mapping
+            files.append((stored.x_xmltv_file, f"{stored.x_xmltv_file} ({NO_GUIDE})"))
         probe = service.probe_results([channel_id]).get(channel_id)
         others = backup_choices(channel, channel_id)
         return render(request, "partials/channel_form.html", channel_id=channel_id, c=channel, error=error,
-                      labels=CHANNEL_LABELS, files=xmltv_files(service), categories=categories(service),
+                      labels=CHANNEL_LABELS, files=files, categories=categories(service),
                       probe=probe, backup_choices=others, file=file, selected=channel.x_mapping,
                       label=picker_label(service, file, channel.x_mapping))  # fmt: skip
 
@@ -506,15 +526,19 @@ def routes(service: Service) -> list[BaseRoute]:
             preview = channel.copy()  # what was entered, so nothing is lost
             for key, value in data.items():
                 setattr(preview, CHANNEL_ATTRIBUTES[key], value)
-            return channel_form(request, channel_id, preview, str(exc))
+            return channel_form(request, channel_id, channel, preview, str(exc))
         return done("Saved")
 
     async def xmltv_picker(request: Request) -> Response:
         """The XMLTV channel picker after another guide file was chosen: the guide channel with the
-        stream's tvg-id is preselected if the file has one (as in Go)."""
+        stream's tvg-id is preselected if the file has one (as in Go). Back on the channel's own
+        guide while that is not loaded, the stored guide channel is."""
         file = request.query_params.get("x-xmltv-file", "")
         channel = service.channels[request.query_params.get("channel", "")]
-        selected = channel.tvg_id if xmltv_label(service, file, channel.tvg_id) else "-"
+        if file == channel.x_xmltv_file and guide_problem(channel, service.xmltv_mapping) == NO_GUIDE:
+            selected = channel.x_mapping
+        else:
+            selected = channel.tvg_id if xmltv_label(service, file, channel.tvg_id) else "-"
         return render(request, "partials/xmltv_picker.html", file=file, selected=selected,
                       label=picker_label(service, file, selected))  # fmt: skip
 
@@ -534,12 +558,27 @@ def routes(service: Service) -> list[BaseRoute]:
         # the result for the dialog, and the channel's Probe cell in the list behind it (out-of-band)
         return render(request, "partials/probe_done.html", probe=record, error="", id=channel_id, p=record)
 
+    async def rematch(ids: list[str]) -> Response:
+        try:
+            result = await service.rematch_channels(ids)
+        except ERRORS as exc:
+            return Response("", headers=events(toast=str(exc)))
+        matched = result.by_id + result.by_name
+        if not matched and not result.unmatched:
+            message = "None of the selected channels has a missing guide"
+        else:
+            counts = f"({result.by_id} by id, {result.by_name} by name), {result.unmatched} still missing"
+            message = f"Re-matched {matched} {counts}"
+        return done(message, close=False)
+
     async def mapping_bulk(request: Request) -> Response:
         async with request.form() as form:
             ids = [i for i in form.getlist("ids") if isinstance(i, str)]
             action, value = form_text(form, "action"), form_text(form, "value")
         if not ids:
             return Response("", headers=events(toast="Select channels first"))
+        if action == "rematch":
+            return await rematch(ids)
         actions: dict[str, dict[str, Any]] = {
             "activate": {"x-active": True}, "deactivate": {"x-active": False},
             "hide": {"x-hide-channel": True}, "unhide": {"x-hide-channel": False},

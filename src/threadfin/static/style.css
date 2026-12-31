@@ -49,6 +49,7 @@ main.center { min-height: 100vh; align-items: center; justify-content: center; }
 .pairs dt { color: var(--muted); }
 .pairs dd { margin: 0; }
 .badge { font-size: .75rem; padding: .05rem .4rem; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+.badge.warning { color: var(--warn); border-color: var(--warn); }
 
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: .45rem .5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
